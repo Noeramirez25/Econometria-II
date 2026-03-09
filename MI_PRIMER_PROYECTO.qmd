@@ -1,0 +1,246 @@
+------------------------------------------------------------------------
+
+---
+title: "ANALISIS_Y_PRONOSTICO_DE_MICROSOFT_MEDIANTE_SERIES_DE_TIEMPO"
+format: html
+editor: visual
+---
+
+```{r}
+#PAQUETES INSTALADOS 
+install.packages("quantmod")
+install.packages("tseries")
+install.packages("forecast")
+install.packages("ggplot2")
+install.packages("xts")
+install.packages("zoo")
+install.packages("urca")
+```
+
+```{r}
+#CARGA DE PAQUETES
+library(quantmod)
+library(tseries)
+library(forecast)
+library(ggplot2)
+library(xts)
+library(zoo)
+```
+
+```{r}
+#DESCARGA DE DATOS
+getSymbols(
+  "MSFT",
+  src  = "yahoo",
+  from = "2010-01-01",
+  to   = Sys.Date(),
+  auto.assign = TRUE
+)
+
+head(MSFT)
+tail(MSFT)
+
+#TRANSFORMACION DE PERCIOS DIARIOS A MENSUALES
+precio_diario <- MSFT$MSFT.Adjusted
+
+precio_mensual <- to.monthly(
+  precio_diario,
+  indexAt = "lastof",
+  OHLC    = FALSE
+)
+
+summary(precio_mensual)
+```
+
+```{r}
+#GRAFICA DEL PRECIO HISTORICO
+plot(precio_mensual,
+     main = "Precio ajustado historico de MSFT",
+     ylab = "USD",
+     col  = "black",
+     lwd  = 2)
+    
+```
+```{r}
+#GRAFICA HISTORICA DEL LOG DEL PRECIO MENSUAL
+plot(log(precio_mensual),
+     main = "LOG DEL PRECIO HISTORICO AJUSTADO DE MSFT",
+     ylab = "ln(Precio)",
+     col  = "black",
+     lwd  = 2)
+```
+
+```{r}
+#ROI LOGARITMICO
+rend <- diff(log(precio_mensual))
+rend <- na.omit(rend)
+
+plot(rend,
+     main = "Rendimientos mensuales de MSFT",
+     col = "darkgreen")
+abline(h = 0, lty = 2)
+#RENDIMIENTO PROMEDIO ESPERADO Y VOLATILIDAD MENSUAL
+mean(rend)
+sd(rend)
+#RENDIMIENTO ANUALIZADO APROXIMADO Y VOLATILIDAD ANUALIZADA
+mean(rend) * 12
+sd(rend) * sqrt(12)
+#HISTOGRAMA
+hist(as.numeric(rend), breaks = 25,
+     main = "DISTRIBUCION DE RENDIMIENTOS",
+     xlab = "rendimiento mensual",
+     col  = "pink")
+
+#DESCOMPOSICION DE LA SERIE DE TIEMPO
+ls()
+length(precio_mensual)
+precio_ts <- ts(as.numeric(precio_mensual),
+                frequency = 12)
+
+descomposicion <- decompose(precio_ts, type = "multiplicative")
+plot(descomposicion)
+```
+
+```{r}
+#PRUEBA DE ESTACIONALIDAD DICKEY FULLER 
+library(tseries)
+ls()
+precio_ts <- ts(as.numeric(precio_mensual), frequency = 12)
+log_precio <- log(precio_ts)
+diff_log <- diff(log_precio)
+par(mfrow = c(2,1))
+
+#I. lo primero que hare es comporbar si el precio es estacionario
+
+adf.test(precio_ts)
+
+#II. lo segundo que hare es comprobar si el log del precio es estacionario
+log_precio <- log(precio_ts)
+adf.test(log_precio)
+
+diff_log <- diff(log_precio)
+adf.test((diff_log))
+
+#RENDIMIENTOS CON DIFF LOG
+diff_log <- diff(log_precio)
+adf.test(na.omit(diff_log))
+
+par(mfrow = c(2,1))
+
+plot(precio_ts, main = "PRECIO ORIGINAL (NO ESTACIONARIO)", col = "black")
+
+plot(diff_log, main = "LOG DIFF (ESTACIONARIO)", col = "black")
+
+par(mfrow = c(1,1))
+```
+
+```{r}
+#ACF -PACF
+par(mfrow = c(2,1))
+acf(na.omit(diff_log), lag.max = 24, main = "ACF rendimientos de MSFT")
+pacf(na.omit(diff_log), lag.max = 24, main = "PACF rendimientos MSFT")
+par(mfrow = c(1,1))
+```
+
+```{r}
+#MODELO ARIMA
+modelo <- auto.arima(log_precio,
+                     stepwise = FALSE,
+                     approximation = FALSE,
+                     trace = TRUE)
+
+summary(modelo)
+```
+
+```{r}
+#DIAGNOSTICO DE RESIUDOS
+checkresiduals(modelo)
+```
+
+```{r}
+#PRUEBA DE Ljung - Box
+Box.test(residuals(modelo), lag = 20, type = "Ljung-Box")
+```
+
+```{r}
+#PRONOSTICO A 12 MESES
+pron <- forecast(modelo, h = 12, level = c(80, 95))
+
+plot(pron, 
+     main = "PRONOSTICO MSFT DE 12 MESES",
+     ylab = "ln(precio)", 
+     fcol = "black")
+```
+
+```{r}
+
+#TABLA RESUMIDA DE RETORNO MENSUAL
+s2 <- var(residuals(modelo))
+
+precios_pron <- exp(pron$mean + s2/2)
+precios_inf95 <- exp(pron$lower[,2])
+precios_sup95 <- exp(pron$upper[,2])
+precios_inf80 <- exp(pron$lower[,1])
+precios_sup80 <- exp(pron$upper[,1])
+
+ultimo <- as.numeric(tail(precio_mensual, 1))
+
+cat("Precio actual:", round(ultimo, 2), "USD\n\n")
+
+resultados <- data.frame(
+  mes     = 1:12,
+  central = round(precios_pron, 2),
+  inf_80  = round(precios_inf80, 2),
+  sup_80  = round(precios_sup80, 2),
+  inf_95  = round(precios_inf95, 2),
+  sup_95  = round(precios_sup95, 2),
+  cambio  = paste0(round((precios_pron/ultimo - 1)*100,1), "%")
+  )
+
+print(resultados)
+```
+
+```{r}
+#GRAFICA DEL PRONOSTICO EN USD (ULTIMOS 24 MESES + LOS 12 PRONOSTICADOS)
+
+hist_reciente <- tail(precio_mensual, 24)
+fechas_hist <- as.Date(index(hist_reciente))
+fechas_pron <- seq(as.Date(end(precio_mensual)) + 30, 
+                   by = "month", length.out = 12)
+
+plot(fechas_hist, as.numeric(hist_reciente),
+      type = "l", col = "black", lwd = 2,
+      xlim = c(min(fechas_hist), max(fechas_pron)),
+      ylim = c(min(precios_inf95) * 0.92, max(precios_sup95) * 1.08),
+      main = "PRONOSTICO MSFT 12 MESES",
+      xlab = "AÑOS", ylab = "Precio (USD)")
+
+#INTERVALORE DE CONFIANZA
+polygon(c(fechas_pron, rev(fechas_pron)),
+        c(precios_sup95, rev(precios_inf95)),
+        col = adjustcolor("gray", 0.5),
+        border = NA)
+
+#LINEA DEL PRONOSTICO 
+lines(fechas_hist, as.numeric(hist_reciente), col ="black", lwd = 2)
+lines(fechas_pron, precios_pron, col = "black", lwd = 2,  lty = 2)
+
+#SEPARACION DEL GRAFICO REAL Y DEL PRONOSTICO
+abline(v = as.Date(end(precio_mensual)), col = "red", lty = 3)
+text(as.Date(end(precio_mensual)), max(as.numeric(hist_reciente)) * 1.01,
+     "inicio del pronostico", col = "black", cex = 0.75, pos = 4)
+
+legend("topleft", bty = "n",
+       legend = c("P. historico", "Pronostico", "IC 80%", "IC 95%"),
+       col    = c("black", "black", "red", "black"),
+       lty    = c(1, 2, NA, NA),
+       pch    = c(NA, NA, 15, 15),
+       pt.cex = 2, lwd = 2)
+```
+
+```{r}
+#METRICAS FINALES DEL MODELO
+accuracy(modelo)
+cat("AIC:", AIC(modelo), "\n")
+cat("BIC:", BIC(modelo), "\n")
+```
