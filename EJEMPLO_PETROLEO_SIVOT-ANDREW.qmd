@@ -1,0 +1,60 @@
+---
+title: "ejemplo_petroleo"
+author: "noe_ramirez"
+format: html
+editor: visual
+---
+
+
+
+```{r}
+library(zoo)
+
+library(zoo)
+
+oil_price <- zoo(as.numeric(as.character(DATA$CL.F.Close)), 
+                 order.by = as.Date(DATA$fecha))
+
+sum(oil_price <= 0, na.rm = TRUE)
+
+oil_price[oil_price <= 0] <- NA
+
+log_oil_price <- log(oil_price)
+diff_log_oil_price <- diff(log_oil_price)
+
+plot(cbind(log_oil_price, diff_log_oil_price))
+```
+
+
+```{r}
+library(urca)
+?ur.za
+# 'model = "both"' evalúa cambios tanto en constante como en tendencia (Modelo A en clase)
+za_price_both <- ur.za(log_oil_price, model = "both", lag = NULL)
+summary(za_price_both)
+
+# Con tedencia (Modelo B)
+za_price_trend <- ur.za(log_oil_price, model = "trend", lag = NULL)
+summary(za_price_both)
+
+
+# Con interpceto (Modelo C)
+za_price_intercept <- ur.za(log_oil_price, model = "intercept", lag = NULL)
+summary(za_price_both)
+```
+```{r}
+za_precio_both <- ur.za(diff_log_oil_price, model = "both", lag = NULL)
+summary(za_precio_both)
+
+
+# Con tedencia (Modelo B)
+za_price_trend <- ur.za(diff_log_oil_price, model = "trend", lag = NULL)
+summary(za_price_trend)
+
+
+# Con interpceto (Modelo C)
+za_price_intercept <- ur.za(diff_log_oil_price, model = "intercept", lag = NULL)
+summary(za_price_intercept)
+```
+
+
