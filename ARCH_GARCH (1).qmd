@@ -1,0 +1,269 @@
+---
+title: "ARCH_GARCH"
+format: html
+editor: visual
+---
+
+```{r}
+library(quantmod)
+getSymbols("OKLO", src = "yahoo", auto.assign = TRUE)
+precios <- Ad(OKLO)
+head(OKLO)
+```
+
+```{r}
+# Rendimientos logarítmicos: )
+# Miden la variación porcentual continua del precio
+precios_ajustados <- OKLO$OKLO.Adjusted
+log_ret <- diff(log(precios_ajustados))
+plot(log_ret)
+```
+
+## Visualización
+
+```{r}
+#
+chartSeries(OKLO, subset = "2026", theme = chartTheme("white"))
+```
+
+## Value at Risk
+
+```{r}
+library(ggplot2)
+# VaR histórico al 5%: cuantil empírico de la distribución de rendimientos
+alpha <- 0.05
+VaR <- quantile(log_ret, alpha, na.rm = TRUE)
+round(VaR, 4)
+
+ggplot(data = data.frame(log_ret), aes(x = log_ret)) +
+  geom_histogram(bins = 50, fill = "skyblue", color = "black") +
+  geom_vline(xintercept = VaR, color = "red", linetype = "dashed", linewidth = 1) +
+  labs(title = "Distribución de rendimientos con VaR",
+       x = "Rendimientos logarítmicos",
+       y = "Frecuencia")
+```
+
+### Curtosis y coeficiente de asimetría
+
+```{r}
+
+sd(log_ret, na.rm = TRUE)
+```
+
+```{r}
+library(moments)
+log_ret <- diff(log(precios))
+log_ret <- na.omit(log_ret)
+
+# Curtosis > 3 indica colas pesadas (leptocúrtica) → distribución no normal
+kurtosis(as.vector(log_ret))
+
+# Sesgo 
+skewness(as.vector(log_ret))
+```
+
+### Prueba de normalidad
+
+```{r}
+# Jarque-Bera
+# Si p < 0.05, rechazamos normalidad 
+jarque.test(as.vector(log_ret))
+```
+
+### ACF de rendimientos
+
+```{r}
+plot(log_ret)
+# ACF 
+acf(as.vector(log_ret))
+```
+
+### ACF de valores absolutos
+
+Los clusters de volatilidad se observan en la ACF de \|rₜ\|.
+
+```{r}
+# ACF: si hay autocorrelación → heterocedasticidad condicional (efecto ARCH)
+acf(abs(as.vector(log_ret)))
+```
+
+```{r}
+# Comparación con serie aleatoria (sin estructura temporal)
+logret_random <- sample(as.vector(log_ret), size = length(log_ret), replace = FALSE)
+acf(abs(logret_random))
+par(mfrow = c(1,2))
+plot(log_ret)
+plot(logret_random, type = 'l')
+par(mfrow = c(1,1))  # restablecer
+```
+
+### Verificando si es necesario un ARCH(q)
+
+```{r}
+
+library(dynlm)
+logret_mean <- dynlm(as.vector(log_ret) ~ 1)
+summary(logret_mean)
+```
+
+```{r}
+
+ehatsq <- ts(resid(logret_mean)^2)
+ARCH_m <- dynlm(ehatsq ~ L(ehatsq))
+summary(ARCH_m)
+```
+
+```{r}
+acf(ARCH_m$residuals)
+acf(abs(ARCH_m$residuals))
+```
+
+### Test ARCH
+
+```{r}
+library(FinTS)
+library(zoo)
+# Prueba formal de 
+# Si p < 0.05: varianza condicional cambia en el tiempo 
+ArchTest(log_ret, lags = 1, demean = TRUE)
+```
+
+```{r}
+library(rugarch)
+```
+
+### Estimación ARCH(1)
+
+#### 1. Identificar el proceso de la media con ARMA
+
+```{r}
+library(forecast)
+# Selección automática del orden ARMA por criterio de información (AIC/BIC)
+auto.arima(as.vector(log_ret))
+```
+
+```{r}
+# ARCH(1) = GARCH(1,0): solo efecto ARCH, sin término de volatilidad rezagada
+model.spec <- ugarchspec(
+  variance.model = list(model = 'sGARCH', garchOrder = c(1, 0)),
+  mean.model     = list(armaOrder = c(2, 2)),
+  distribution.model = "std"   # t-Student: captura colas pesadas
+)
+arch.fit <- ugarchfit(spec = model.spec, data = log_ret, solver = 'solnp')
+arch.fit@fit$matcoef
+```
+
+```{r}
+# Bootstrap para VaR con el modelo ARCH
+boot.garch <- ugarchboot(arch.fit,
+                         method      = "Partial",
+                         sampling    = "raw",
+                         n.ahead     = 1,
+                         n.bootpred  = 100000,
+                         solver      = "solnp")
+rvec  <- boot.garch@fseries
+alpha <- 0.05
+VaR   <- quantile(rvec, alpha)
+round(VaR, 6)
+```
+
+```{r}
+library(ggplot2)
+# VaR dinámico: cambia cada período según σₜ estimada por el modelo
+nu      <- coef(arch.fit)["shape"]
+F_inv   <- qt(0.05, df = nu)
+mu      <- fitted(arch.fit)
+sigma   <- sigma(arch.fit)
+VaR_garch <- mu + sigma * F_inv
+tiempo  <- index(log_ret)
+
+ggplot() +
+  geom_point(aes(y = log_ret,   x = tiempo), colour = 'lightgrey', size = 2) +
+  geom_line( aes(y = VaR_garch, x = tiempo), colour = 'red') +
+  geom_hline(yintercept = sd(log_ret) * qnorm(0.05),
+             colour = 'darkgreen', linewidth = 1.2) +
+  theme_light() +
+  labs(x = '', y = 'Daily Returns',
+       title = 'Value at Risk: ARCH dinámico (rojo) vs VaR normal (verde)')
+```
+
+```{r}
+# Especificación GARCH(1,1) con distribución t-Student
+garch_spec <- ugarchspec(
+  variance.model     = list(model = 'sGARCH', garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(2, 2)),
+  distribution.model = "std"
+)
+
+garch_fit <- ugarchfit(spec = garch_spec, data = log_ret, solver = 'solnp')
+
+# Tabla de coeficientes con significancia
+garch_fit@fit$matcoef
+```
+
+```{r}
+# Criterios de información para comparar ARCH(1) vs GARCH(1,1)
+infocriteria(arch.fit)
+infocriteria(garch_fit)
+# Menor AIC/BIC = mejor ajuste
+```
+
+```{r}
+# Gráficos diagnósticos del GARCH(1,1)
+plot(garch_fit, which = "all")
+```
+
+```{r}
+# Pronóstico de volatilidad para los próximos 10 días
+garch_forecast <- ugarchforecast(garch_fit,
+                                  data    = log_ret,
+                                  n.ahead = 10)
+
+# Extraer σₜ₊ₕ pronosticada
+vol_forecast <- sigma(garch_forecast)
+ret_forecast <- fitted(garch_forecast)
+
+print(round(vol_forecast, 6))
+```
+
+```{r}
+# Visualización del pronóstico
+library(ggplot2)
+
+# Serie histórica de volatilidad (últimos 60 días) + pronóstico
+sigma_hist <- tail(as.numeric(sigma(garch_fit)), 60)
+tiempo_hist <- tail(index(log_ret), 60)
+
+sigma_pred   <- as.numeric(vol_forecast)
+tiempo_pred  <- seq(max(tiempo_hist) + 1, by = "day", length.out = 10)
+
+df_hist <- data.frame(fecha = tiempo_hist, sigma = sigma_hist, tipo = "Histórica")
+df_pred <- data.frame(fecha = tiempo_pred, sigma = sigma_pred,  tipo = "Pronóstico")
+df_all  <- rbind(df_hist, df_pred)
+
+ggplot(df_all, aes(x = fecha, y = sigma, colour = tipo)) +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = c("Histórica" = "steelblue", "Pronóstico" = "firebrick")) +
+  theme_light() +
+  labs(title    = "Pronóstico de volatilidad condicional GARCH(1,1)",
+       subtitle = "σₜ histórica (azul) y pronóstico 10 días (rojo)",
+       x = "", y = "Volatilidad condicional (σₜ)",
+       colour = "")
+```
+
+```{r}
+# VaR dinámico con GARCH(1,1)
+nu_g        <- coef(garch_fit)["shape"]
+F_inv_g     <- qt(0.05, df = nu_g)
+mu_g        <- fitted(garch_fit)
+sigma_g     <- sigma(garch_fit)
+VaR_garch11 <- mu_g + sigma_g * F_inv_g
+tiempo      <- index(log_ret)
+
+ggplot() +
+  geom_point(aes(y = log_ret,      x = tiempo), colour = 'lightgrey', size = 1.5) +
+  geom_line( aes(y = VaR_garch11,  x = tiempo), colour = 'firebrick', linewidth = 0.8) +
+  theme_light() +
+  labs(title = "VaR dinámico al 5% — GARCH(1,1)",
+       x = "", y = "Rendimiento diario")
+```
