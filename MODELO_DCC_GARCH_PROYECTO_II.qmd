@@ -1,0 +1,350 @@
+---
+title: "DCC_GARCH_PARCIAL_II"
+format: html
+editor: visual
+---
+
+```{r}
+#LIBRERIAS
+library(quantmod)
+library(rugarch)
+library(rmgarch)
+library(xts)
+library(ggplot2)
+library(reshape2)
+library(PortfolioAnalytics)
+library(ROI)
+library(ROI.plugin.quadprog)
+# DATOS
+tickers <- c("MSFT", "AMD", "NVDA", "CRM", "ADBE")
+getSymbols(tickers, src = "yahoo", from = "2022-01-20", auto.assign = TRUE)
+#I.EXTRACCION DE PRECIOS AJUSTADOS Y CREACION DE MATRIZ CONJUNTA
+precios <- merge(Ad(MSFT), Ad(AMD), Ad(NVDA), Ad(CRM), Ad(ADBE))
+colnames(precios) <- tickers
+#II. RETORNOS LOGARITMICOS DIARIOS
+log_ret <- na.omit(diff(log(precios)))
+cat("Periodo de análisis:", format(start(log_ret)), "a", format(end(log_ret)), "\n")
+cat("Observaciones:", nrow(log_ret), "\n")
+#III. ESTADISTICAS DESCRIBTIVAS
+library(moments)
+desc_stats <- data.frame(
+  Media      = round(colMeans(log_ret) * 252, 4),          # anualizada
+  Volatilidad = round(apply(log_ret, 2, sd) * sqrt(252), 4), # anualizada
+  Sesgo      = round(apply(log_ret, 2, skewness), 4),
+  Curtosis   = round(apply(log_ret, 2, kurtosis), 4)
+)
+print(desc_stats)
+```
+
+```{r}
+#IV. ESPECIFICACION GARCH UNIVARIADO POR ACTIVO 
+spec_univariado <- ugarchspec(
+  variance.model     = list(model = "sGARCH", garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(1, 1), include.mean = TRUE),
+  distribution.model = "std"   # t-Student: mejor calibración de colas extremas
+)
+# Ajustamos el mismo spec a cada activo 
+fits_garch <- vector("list", length(tickers))
+names(fits_garch) <- tickers
+for (ticker in tickers) {
+  fits_garch[[ticker]] <- ugarchfit(
+    spec   = spec_univariado,
+    data   = log_ret[, ticker],
+    solver = "solnp"
+  )
+  cat("GARCH ajustado:", ticker, "\n")
+}
+# Revisar coeficientes clave 
+cat("\n--- Persistencia de volatilidad (α + β) ---\n")
+for (ticker in tickers) {
+  coefs <- coef(fits_garch[[ticker]])
+  persistencia <- coefs["alpha1"] + coefs["beta1"]
+  cat(sprintf("%s: α+β = %.4f\n", ticker, persistencia))
+}
+#V. MODELO DCC_GARCH
+spec_dcc <- dccspec(
+  uspec    = multispec(replicate(length(tickers), spec_univariado)),
+  dccOrder = c(1, 1),
+  distribution = "mvt"   # t-Student multivariada — más conservadora en las colas
+)
+set.seed(42)
+fit_dcc <- dccfit(spec_dcc, data = log_ret, solver = "solnp")
+cat("\n--- Coeficientes DCC ---\n")
+print(fit_dcc@mfit$matcoef)
+# Extraer parámetros DCC
+dcc_params <- fit_dcc@mfit$matcoef
+cat(sprintf("\nα DCC (reactividad): %.4f\n", dcc_params["[Joint]dcca1", 1]))
+cat(sprintf("β DCC (persistencia): %.4f\n", dcc_params["[Joint]dccb1", 1]))
+cat(sprintf("α+β DCC:             %.4f\n",
+            dcc_params["[Joint]dcca1", 1] + dcc_params["[Joint]dccb1", 1]))
+#V. EXTRACCION DE RESULTADOS
+correlaciones_dinamicas <- rcor(fit_dcc)
+covarianzas_dinamicas <- rcov(fit_dcc)
+volatilidades <- sigma(fit_dcc)
+colnames(volatilidades) <- tickers
+fechas <- index(log_ret)
+```
+
+```{r}
+#VI. VISUALIZACION DE CORRELACIONES DINAMICAS
+extraer_correlacion <- function(rcor_array, i, j) {
+  as.numeric(rcor_array[i, j, ])
+}
+pares_plot <- list(
+  c(3, 2),  # NVDA - AMD 
+  c(1, 3),  # MSFT - NVDA 
+  c(4, 5),  # CRM - ADBE 
+  c(1, 4),  # MSFT - CRM 
+  c(2, 5)   # AMD - ADBE 
+)
+nombres_pares <- c("NVDA-AMD", "MSFT-NVDA", "CRM-ADBE", "MSFT-CRM", "AMD-ADBE")
+df_corr <- data.frame(fecha = fechas)
+for (k in seq_along(pares_plot)) {
+  par <- pares_plot[[k]]
+  df_corr[[nombres_pares[k]]] <- extraer_correlacion(correlaciones_dinamicas, par[1], par[2])
+}
+df_corr_long <- melt(df_corr, id.vars = "fecha", variable.name = "Par", value.name = "Correlacion")
+ggplot(df_corr_long, aes(x = fecha, y = Correlacion, colour = Par)) +
+  geom_line(linewidth = 0.7, alpha = 0.85) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey9") +
+  facet_wrap(~Par, ncol = 2, scales = "free_y") +
+  theme_light(base_size = 11) +
+  labs(
+    title    = "Correlaciones Dinámicas — DCC-GARCH",
+    subtitle = "La correlación varía en el tiempo: los picos coinciden con períodos de estrés de mercado",
+    x = "", y = "Correlación condicional",
+    caption  = "Modelo: DCC-GARCH(1,1) con distribución t-Student multivariada"
+  ) +
+  theme(legend.position = "none",
+        strip.background = element_rect(fill = "red"),
+        strip.text = element_text(colour = "white", face = "bold"))
+#VII.  MAPA DE CALOR DE CORRELACIÓN PROMEDIO Y CORRELACIÓN EN CRISIS
+n_activos <- length(tickers)
+corr_promedio <- matrix(0, n_activos, n_activos)
+for (t in 1:dim(correlaciones_dinamicas)[3]) {
+  corr_promedio <- corr_promedio + correlaciones_dinamicas[,,t]
+}
+corr_promedio <- corr_promedio / dim(correlaciones_dinamicas)[3]
+rownames(corr_promedio) <- colnames(corr_promedio) <- tickers
+
+# Periodos de alta volatilidad
+vol_port_ew <- rowMeans(volatilidades)
+umbral_crisis <- quantile(vol_port_ew, 0.80)
+idx_crisis <- which(vol_port_ew > umbral_crisis)
+
+corr_crisis <- matrix(0, n_activos, n_activos)
+for (t in idx_crisis) {
+  corr_crisis <- corr_crisis + correlaciones_dinamicas[,,t]
+}
+corr_crisis <- corr_crisis / length(idx_crisis)
+rownames(corr_crisis) <- colnames(corr_crisis) <- tickers
+# Diferencia
+corr_diferencia <- corr_crisis - corr_promedio
+# Visualizacion de los mapas
+graficar_heatmap <- function(mat, titulo, low_col = "red", high_col = "green") {
+  df <- melt(mat)
+  colnames(df) <- c("Activo1", "Activo2", "Correlacion")
+  ggplot(df, aes(x = Activo1, y = Activo2, fill = Correlacion)) +
+    geom_tile(colour = "gray9", linewidth = 0.5) +
+    geom_text(aes(label = round(Correlacion, 2)), size = 3.5, fontface = "bold") +
+    scale_fill_gradient2(low = low_col, mid = "white", high = high_col,
+                         midpoint = 0, limits = c(-1, 1)) +
+    theme_minimal(base_size = 11) +
+    labs(title = titulo, x = "", y = "", fill = "ρ") +
+    theme(axis.text = element_text(face = "bold"))
+}
+print(graficar_heatmap(corr_promedio, "Correlación Promedio (período completo)"))
+print(graficar_heatmap(corr_crisis,   "Correlación en Crisis (top 20% volatilidad)"))
+print(graficar_heatmap(corr_diferencia,
+                       "Incremento de correlación en crisis (Crisis − Promedio)",
+                       low_col = "red", high_col = "green"))
+#VIII. VOLATILIDADES CONDICIONALES 
+df_vol <- data.frame(fecha = fechas, as.data.frame(volatilidades * sqrt(252)))
+df_vol_long <- melt(df_vol, id.vars = "fecha", variable.name = "Activo", value.name = "Volatilidad")
+ggplot(df_vol_long, aes(x = fecha, y = Volatilidad, colour = Activo)) +
+  geom_line(linewidth = 0.7) +
+  facet_wrap(~Activo, ncol = 2, scales = "free_y") +
+  theme_light(base_size = 11) +
+  labs(
+    title    = "Volatilidad Condicional Anualizada — GARCH(1,1) por Activo",
+    subtitle = "Los picos reflejan eventos específicos: resultados, macro, eventos nucleares, etc.",
+    x = "", y = "Volatilidad anualizada",
+    caption  = "Fuente: Yahoo Finance | Modelo: DCC-GARCH"
+  ) +
+  theme(legend.position = "none",
+        strip.background = element_rect(fill = "grey1"),
+        strip.text = element_text(colour = "white", face = "bold"))
+#IX. RIESGO DE PORTAFOLIO - VARIANZA DINAMICA
+n_obs <- nrow(log_ret)
+# Portafolio equitativo
+w_eq <- rep(1 / n_activos, n_activos)
+# Mi protafolio
+w_me <- c(0.35, 0.10, 0.10, 0.20, 0.25) # MSFT, AMD, NVDA, CRM, ADBE
+# Portafolio agresivo
+w_agresivo <- c(0.10, 0.25, 0.30, 0.25, 0.10)
+names(w_me)          <- tickers
+names(w_agresivo)    <- tickers
+# Calcular varianza del portafolio en cada t
+varianza_port <- function(pesos, cov_array) {
+  n_t <- dim(cov_array)[3]
+  var_t <- numeric(n_t)
+  for (t in 1:n_t) {
+    Ht <- cov_array[,,t]
+    var_t[t] <- as.numeric(t(pesos) %*% Ht %*% pesos)
+  }
+  var_t
+}
+var_eq   <- varianza_port(w_eq, covarianzas_dinamicas)
+var_me <- varianza_port(w_me, covarianzas_dinamicas)
+var_agr  <- varianza_port(w_agresivo, covarianzas_dinamicas)
+# Anualizacion de la volatilidad diaria del portafolio
+vol_eq   <- sqrt(var_eq)   * sqrt(252)
+vol_me <- sqrt(var_me) * sqrt(252)
+vol_agr  <- sqrt(var_agr)  * sqrt(252)
+df_riesgo <- data.frame(
+  fecha         = fechas,
+  EquallyWeighted = vol_eq,
+  Conservador   = vol_me,
+  Agresivo      = vol_agr
+)
+df_riesgo_long <- melt(df_riesgo, id.vars = "fecha",
+                        variable.name = "Portafolio", value.name = "Volatilidad")
+ggplot(df_riesgo_long, aes(x = fecha, y = Volatilidad, colour = Portafolio)) +
+  geom_line(linewidth = 0.9, alpha = 0.9) +
+  scale_colour_manual(values = c("#00FF7F", "#6A5ACD", "#FF0035")) +
+  theme_light(base_size = 11) +
+  labs(
+    title    = "Evolución del Riesgo de Portafolio — Varianza DCC Dinámica",
+    subtitle = "Los tres  perfiles de riesgo",
+    x = "", y = "Volatilidad anualizada del portafolio",
+    colour   = "Portafolio",
+    caption  = ")"
+  ) +
+  theme(legend.position = "bottom")
+# Resumen estadistico 
+cat("\nRiesgo promedio anualizado por portafolio\n")
+cat(sprintf("Equally Weighted : %.2f%%\n", mean(vol_eq) * 100))
+cat(sprintf("Conservador      : %.2f%%\n", mean(vol_me) * 100))
+cat(sprintf("Agresivo         : %.2f%%\n", mean(vol_agr) * 100))
+
+```
+
+```{r}
+#X. VALOR EN RIESGO DINÁMICO DEL PORTAFOLIO
+ret_port_eq <- as.numeric(log_ret %*% w_eq)
+mu_port     <- mean(ret_port_eq)
+# Grados de libertad promedio de los GARCHs individuales 
+nu_promedio <- mean(sapply(tickers, function(t) coef(fits_garch[[t]])["shape"]))
+VaR_dcc <- mu_port + sqrt(var_eq) * qt(0.05, df = nu_promedio)
+vol_estatica <- sd(ret_port_eq)
+VaR_estatico <- mu_port + vol_estatica * qt(0.05, df = nu_promedio)
+df_var <- data.frame(
+  fecha        = fechas,
+  Retorno      = ret_port_eq,
+  VaR_DCC      = VaR_dcc,
+  VaR_Estatico = VaR_estatico
+)
+ggplot(df_var, aes(x = fecha)) +
+  geom_point(aes(y = Retorno), colour = "#58FFFE", size = 0.8, alpha = 0.6) +
+  geom_line(aes(y = VaR_DCC, colour = "VaR dinámico (DCC)"), linewidth = 0.8) +
+  geom_hline(aes(yintercept = VaR_Estatico, colour = "VaR estático"),
+             linewidth = 1, linetype = "dashed") +
+  scale_colour_manual(values = c("VaR dinámico (DCC)" = "#000000",
+                                 "VaR estático"      = "#FF0000")) +
+  theme_light(base_size = 11) +
+  labs(
+    title    = "Valor en Riesgo (VaR) al 5% — Portafolio Equitativo",
+    subtitle = "El VaR dinámico responde a cambios en la volatilidad, mientras que el estático permanece constante",
+    x = "", y = "Retornos diarios",
+    colour   = "",
+    caption  = "Estimación basada en DCC-GARCH con distribución t-Student"
+  ) +
+  theme(legend.position = "bottom")
+# Backtesting del VaR (conteo de violaciones)
+violaciones_dcc   <- sum(ret_port_eq < VaR_dcc, na.rm = TRUE)
+violaciones_estat <- sum(ret_port_eq < VaR_estatico, na.rm = TRUE)
+
+tasa_viol_dcc   <- violaciones_dcc / length(ret_port_eq)
+tasa_viol_estat <- violaciones_estat / length(ret_port_eq)
+
+cat("\n--- Evaluación del VaR al 5% ---\n")
+cat(sprintf("VaR dinámico (DCC): %d violaciones (%.2f%%)\n",
+            violaciones_dcc, tasa_viol_dcc * 100))
+cat(sprintf("VaR estático      : %d violaciones (%.2f%%)\n",
+            violaciones_estat, tasa_viol_estat * 100))
+cat("Referencia teórica: ~5% de violaciones\n")
+#XI. OPTIMIZACIÓN DE PORTAFOLIO CON COVARIANZA DCC
+H_ultimo <- covarianzas_dinamicas[,, n_obs]
+rownames(H_ultimo) <- colnames(H_ultimo) <- tickers
+# Retornos medios historicos anualizados
+mu_activos <- colMeans(log_ret) * 252
+# Minima varianza
+library(quadprog)
+Dmat <- 2 * H_ultimo
+dvec <- rep(0, n_activos)
+Amat <- cbind(rep(1, n_activos), diag(n_activos))
+bvec <- c(1, rep(0, n_activos))
+sol_mv <- solve.QP(Dmat, dvec, Amat, bvec, meq = 1)
+w_mv   <- sol_mv$solution
+names(w_mv) <- tickers
+# Volatilidad del portafolio
+vol_mv <- sqrt(t(w_mv) %*% H_ultimo %*% w_mv) * sqrt(252)
+cat("\nPortafolio de Mínima Varianza (DCC)\n")
+print(round(w_mv, 4))
+cat(sprintf("Volatilidad anualizada: %.2f%%\n", vol_mv * 100))
+cat(sprintf("Retorno esperado anual: %.2f%%\n",
+            sum(w_mv * mu_activos) * 100))
+# Visualizacion
+df_pesos <- data.frame(
+  Portafolio = rep(c("Equitativo", "Mínima Varianza (DCC)", "Conservador", "Agresivo"), each = n_activos),
+  Activo     = rep(tickers, 4),
+  Peso       = c(w_eq, w_mv, w_me, w_agresivo)
+)
+ggplot(df_pesos, aes(x = Activo, y = Peso, fill = Activo)) +
+  geom_col() +
+  facet_wrap(~Portafolio, ncol = 2) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_light(base_size = 11) +
+  labs(
+    title    = "Distribucion del peso en cada portafolio",
+    subtitle = "El portafolio de mínima varianza se construye con la matriz de covarianzas DCC más reciente",
+    x = "", y = "Proporción del portafolio"
+  ) +
+  theme(
+    legend.position = "none",
+    strip.background = element_rect(fill = "red"),
+    strip.text = element_text(colour = "white", face = "bold")
+  )
+#XII.  PRONOSTICO DCC
+forecast_dcc <- dccforecast(fit_dcc, n.ahead = 5)
+vol_raw      <- sigma(forecast_dcc)[[1]]
+vol_forecast <- matrix(as.numeric(vol_raw),
+                       nrow = 5, ncol = length(tickers), byrow = FALSE)
+rownames(vol_forecast) <- paste0("t+", 1:5)
+colnames(vol_forecast) <- tickers
+cat("\nPronóstico de volatilidad (siguientes 5 días\n")
+print(round(vol_forecast * sqrt(252), 4))   
+cat("Nota: volatilidad expresada en términos anualizados\n")
+cov_raw       <- rcov(forecast_dcc)[[1]]
+H_forecast_t1 <- matrix(as.numeric(cov_raw[,,1]),
+                        nrow = length(tickers), ncol = length(tickers))
+
+rownames(H_forecast_t1) <- colnames(H_forecast_t1) <- tickers
+
+cat("\n--- Matriz de covarianza esperada (t+1) ---\n")
+print(round(H_forecast_t1 * 252, 6))   # anualizada
+cat("Esta matriz refleja el riesgo conjunto esperado entre los activos\n")
+```
+
+```{r}
+#RESUMEN FINAL
+cov_raw       <- rcov(forecast_dcc)[[1]]
+H_forecast_t1 <- matrix(as.numeric(cov_raw[,,1]),
+                        nrow = length(tickers), ncol = length(tickers))
+
+rownames(H_forecast_t1) <- colnames(H_forecast_t1) <- tickers
+
+cat("\n--- Matriz de covarianza esperada (t+1) ---\n")
+print(round(H_forecast_t1 * 252, 6))  
+cat("Esta matriz refleja el riesgo conjunto esperado entre los activos\n")
+```
